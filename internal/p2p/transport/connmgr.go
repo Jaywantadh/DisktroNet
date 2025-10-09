@@ -1,12 +1,12 @@
 package transport
 
 import (
-	"context"
-	"net"
-	"math/rand"
-	"sync"
-	"sync/atomic"
-	"time"
+    "context"
+    "net"
+    "math/rand"
+    "sync"
+    "sync/atomic"
+    "time"
 )
 
 // ConnectionManager manages secure connections and liveness.
@@ -36,6 +36,10 @@ type ConnMgrOptions struct {
     // Injected dialing and handshake
     DialFunc  func(ctx context.Context, addr string) (net.Conn, error)
     Handshake Handshake // optional
+    // Optional orchestrator for policy-based escalation (Direct -> UDP -> Relay)
+    Orchestrator *NATOrchestrator
+    // Optional identity for orchestrator flows
+    SelfID string
 }
 
 // shard holds a partition of peer connections to reduce lock contention.
@@ -237,27 +241,54 @@ func (p *peerConn) ensure(ctx context.Context, addr string) (net.Conn, error) {
                 dctx, cancel = context.WithTimeout(ctx, p.m.opts.DialTimeout)
                 defer cancel()
             }
-            if p.m.opts.DialFunc == nil {
+            // metrics: attempt
+            Metrics.DialAttempt(p.peerID)
+            var c net.Conn
+            var err error
+            if o := p.m.opts.Orchestrator; o != nil {
+                // Use orchestrator escalation policy
+                o.DialTimeout = p.m.opts.DialTimeout
+                res, cerr := o.Connect(dctx, p.m.opts.SelfID, p.peerID, addr)
+                if cerr == nil {
+                    switch res.Mode {
+                    case ConnectDirectTCP:
+                        c = res.Conn
+                    case ConnectRelay:
+                        if res.Relay != nil { c = NewSessionConn(res.Relay) }
+                    case ConnectUDPHole:
+                        // No stream abstraction; treat as not connected and continue retries
+                        err = context.DeadlineExceeded
+                    }
+                } else {
+                    err = cerr
+                }
+            } else if p.m.opts.DialFunc != nil {
+                // Legacy direct dial path
+                raw, derr := p.m.opts.DialFunc(dctx, addr)
+                if derr == nil {
+                    c = raw
+                    if p.m.opts.Handshake != nil {
+                        if cc, herr := p.m.opts.Handshake.Client(raw); herr == nil {
+                            c = cc
+                        } else {
+                            _ = raw.Close()
+                            err = herr
+                        }
+                    }
+                } else {
+                    err = derr
+                }
+            } else {
                 p.mu.Lock(); p.lastErr = ErrNoDialFunc; p.mu.Unlock()
                 return nil, ErrNoDialFunc
             }
-            raw, err := p.m.opts.DialFunc(dctx, addr)
-            if err == nil {
-                c := raw
-                if p.m.opts.Handshake != nil {
-                    if cc, herr := p.m.opts.Handshake.Client(raw); herr == nil {
-                        c = cc
-                    } else {
-                        _ = raw.Close()
-                        p.mu.Lock(); p.lastErr = herr; p.mu.Unlock()
-                        err = herr
-                    }
-                }
-                if err == nil {
-                    p.setConn(c)
-                    return c, nil
-                }
+            if err == nil && c != nil {
+                Metrics.DialSuccess("ensure")
+                p.setConn(c)
+                return c, nil
             }
+            // metrics: failure
+            Metrics.DialFailure("ensure")
             // failed: store error and backoff
             p.mu.Lock(); p.lastErr = err; p.mu.Unlock()
             // compute backoff with jitter
