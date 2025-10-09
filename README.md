@@ -1,6 +1,7 @@
 # DisktroNet
 
-![DisktroNet](./DisktroNet.png)
+[![DisktroNet](./DisktroNet.png)](https://disktronet-documentation.vercel.app/)
+## Tap the Icon for Documentation Website.
 
 Documentation: [Architecture](./ARCHITECTURE.md) | [API Reference](./API_REFERENCE.md) | [Specification](./SPECIFICATION.md)
 
